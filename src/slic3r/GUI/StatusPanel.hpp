@@ -74,6 +74,7 @@ class wgtDeviceFilamentHotendWebPanel;
 class wgtHotendRackControl;
 class wgtRackExtruder;
 class CameraFullscreenFrame;
+class CameraTimeOverlay;
 class wgtDeviceFilamentHotendTab;
 
 enum CameraRecordingStatus {
@@ -463,6 +464,7 @@ protected:
     wxBoxSizer *m_camera_media_sizer{ nullptr };
     CameraFullscreenFrame *m_camera_fullscreen_frame{ nullptr };
     wxPanel *m_camera_placeholder{ nullptr };
+    CameraTimeOverlay *m_camera_time_overlay{ nullptr }; // remaining / finish time over the live view
 
     wxBitmap m_bitmap_camera;
 
@@ -725,6 +727,10 @@ public:
     bool is_camera_fullscreen() const;
     void toggle_camera_fullscreen();
     void close_camera_fullscreen();
+
+    // Live view overlay: remaining print time and local finish time (12h, AM/PM).
+    void update_camera_time_overlay(int left_time_secs, bool is_printing_finished);
+    void clear_camera_time_overlay();
 
 private:
     void on_ams_rack_switch(wxCommandEvent& event);

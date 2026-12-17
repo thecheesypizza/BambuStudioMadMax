@@ -1,6 +1,7 @@
 #include "StatusPanel.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 #include "I18N.hpp"
 #include "Widgets/Label.hpp"
@@ -207,6 +208,188 @@ private:
     bool                      m_hover{false};
 };
 
+// Floating overlay drawn over the camera live view (embedded and fullscreen) that shows the
+// remaining print time as a countdown and the estimated local finish time with AM/PM.
+// It is a popup window, like CameraFullscreenCloseButton, because the video is a native
+// window that ordinary child controls cannot paint over. It appears when the mouse moves
+// over the video and fades out after a few seconds of mouse idle.
+class CameraTimeOverlay : public wxPopupWindow
+{
+public:
+    using AnchorFn = std::function<wxRect()>; // screen rect of the video area; empty = do not show
+
+    CameraTimeOverlay(wxWindow *parent, AnchorFn anchor)
+        : wxPopupWindow(parent, wxBORDER_NONE)
+        , m_anchor(std::move(anchor))
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_hide_timer.SetOwner(this, wxWindow::NewControlId());
+        m_fade_timer.SetOwner(this, wxWindow::NewControlId());
+        Bind(wxEVT_PAINT, &CameraTimeOverlay::on_paint, this);
+        Bind(wxEVT_MOTION, [this](wxMouseEvent &e) { poke(); e.Skip(); });
+        Bind(wxEVT_TIMER, &CameraTimeOverlay::on_hide_timer, this, m_hide_timer.GetId());
+        Bind(wxEVT_TIMER, &CameraTimeOverlay::on_fade_timer, this, m_fade_timer.GetId());
+        Hide();
+    }
+
+    // Latest values from the printer. Not active (no print running) hides the overlay.
+    void set_time(int left_time_secs, bool active)
+    {
+        m_left_time_secs = std::max(0, left_time_secs);
+        m_reported_at    = std::chrono::steady_clock::now();
+        m_active         = active;
+        if (!m_active) {
+            hide_now();
+        } else if (IsShown()) {
+            update_layout();
+            Refresh();
+        }
+    }
+
+    void copy_time_from(const CameraTimeOverlay &other)
+    {
+        m_left_time_secs = other.m_left_time_secs;
+        m_reported_at    = other.m_reported_at;
+        m_active         = other.m_active;
+    }
+
+    // Mouse activity over the video: show at full opacity and restart the idle timer.
+    void poke()
+    {
+        if (!m_active || !update_layout()) {
+            hide_now();
+            return;
+        }
+        m_fade_timer.Stop();
+        m_alpha = 200;
+        if (!IsShown()) Show();
+        Raise();
+        Refresh();
+        m_hide_timer.StartOnce(3000);
+    }
+
+    void hide_now()
+    {
+        m_hide_timer.Stop();
+        m_fade_timer.Stop();
+        m_alpha = 0;
+        if (IsShown()) Hide();
+    }
+
+private:
+    int remaining_secs() const
+    {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - m_reported_at).count();
+        return std::max(0, m_left_time_secs - static_cast<int>(elapsed));
+    }
+
+    void make_lines(wxString &line1, wxString &line2) const
+    {
+        const int left = remaining_secs();
+        if (left <= 0) {
+            line1 = _L("Almost complete");
+            line2.clear();
+            return;
+        }
+        line1 = wxString::Format(_L("Remaining: %s"), from_u8(get_bbl_monitor_time_dhm(left)));
+        const BBLFinishTime finish = get_bbl_finish_time(left, /*use_12h_format=*/true);
+        line2 = _L("Estimated finish time: ") + from_u8(finish.time);
+        if (finish.day_offset != 0) line2 += wxString::Format(" +%d", finish.day_offset);
+    }
+
+    wxFont overlay_font(bool bold) const
+    {
+        wxFont font = Label::Body_14;
+        if (bold) font.SetWeight(wxFONTWEIGHT_BOLD);
+        return font;
+    }
+
+    // Size to the text and place at the bottom-left of the video. Returns false if there is
+    // nowhere to show it (video hidden, minimised, or moved to the fullscreen window).
+    bool update_layout()
+    {
+        const wxRect anchor = m_anchor ? m_anchor() : wxRect();
+        if (anchor.IsEmpty()) return false;
+
+        wxString line1, line2;
+        make_lines(line1, line2);
+        wxClientDC dc(this);
+        dc.SetFont(overlay_font(true));
+        wxSize s1 = dc.GetTextExtent(line1);
+        dc.SetFont(overlay_font(false));
+        wxSize s2 = line2.empty() ? wxSize(0, 0) : dc.GetTextExtent(line2);
+
+        const int pad_x  = FromDIP(12);
+        const int pad_y  = FromDIP(8);
+        const int gap    = line2.empty() ? 0 : FromDIP(4);
+        const int margin = FromDIP(16);
+        const wxSize size(std::max(s1.x, s2.x) + 2 * pad_x, s1.y + gap + s2.y + 2 * pad_y);
+
+        SetSize(size);
+        Move(wxPoint(anchor.GetLeft() + margin, anchor.GetBottom() - margin - size.y));
+        return true;
+    }
+
+    void on_paint(wxPaintEvent &)
+    {
+        wxAutoBufferedPaintDC paint_dc(this);
+        paint_dc.SetBackground(wxBrush(wxColour(0, 0, 0, 0)));
+        paint_dc.Clear();
+        if (m_alpha <= 0) return;
+
+        wxString line1, line2;
+        make_lines(line1, line2);
+
+        wxGCDC       dc(paint_dc);
+        const wxSize size  = GetClientSize();
+        const int    pad_x = FromDIP(12);
+        const int    pad_y = FromDIP(8);
+
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(wxColour(18, 18, 18, m_alpha)));
+        dc.DrawRoundedRectangle(0, 0, size.x, size.y, FromDIP(8));
+
+        const int text_alpha = std::min(255, m_alpha + 55);
+        dc.SetTextForeground(wxColour(255, 255, 255, text_alpha));
+        dc.SetFont(overlay_font(true));
+        dc.DrawText(line1, pad_x, pad_y);
+        if (!line2.empty()) {
+            const int y = pad_y + dc.GetTextExtent(line1).y + FromDIP(4);
+            dc.SetFont(overlay_font(false));
+            dc.SetTextForeground(wxColour(225, 225, 225, text_alpha));
+            dc.DrawText(line2, pad_x, y);
+        }
+    }
+
+    void on_hide_timer(wxTimerEvent &)
+    {
+        m_fade_elapsed_ms  = 0;
+        m_fade_start_alpha = m_alpha;
+        m_fade_timer.Start(30);
+    }
+
+    void on_fade_timer(wxTimerEvent &)
+    {
+        m_fade_elapsed_ms += 30;
+        if (m_fade_elapsed_ms >= 300 || (m_anchor && m_anchor().IsEmpty())) {
+            hide_now();
+            return;
+        }
+        m_alpha = m_fade_start_alpha * (300 - m_fade_elapsed_ms) / 300;
+        Refresh();
+    }
+
+    AnchorFn                              m_anchor;
+    wxTimer                               m_hide_timer;
+    wxTimer                               m_fade_timer;
+    int                                   m_alpha{0};
+    int                                   m_fade_elapsed_ms{0};
+    int                                   m_fade_start_alpha{0};
+    int                                   m_left_time_secs{0};
+    bool                                  m_active{false};
+    std::chrono::steady_clock::time_point m_reported_at{std::chrono::steady_clock::now()};
+};
+
 class CameraFullscreenFrame : public wxFrame
 {
 public:
@@ -233,6 +416,11 @@ public:
             [this] { request_close(); },
             [this](bool hover) { on_close_hover_changed(hover); });
         m_close_button->Hide();
+
+        m_time_overlay = new CameraTimeOverlay(this, [this]() -> wxRect {
+            if (!IsShown() || IsIconized()) return wxRect();
+            return display_geometry_for(this);
+        });
 
         Bind(wxEVT_CLOSE_WINDOW, &CameraFullscreenFrame::on_close, this);
         Bind(wxEVT_ACTIVATE, &CameraFullscreenFrame::on_activate, this);
@@ -279,6 +467,7 @@ public:
     }
 
     wxWindow *video_parent() const { return m_video_host; }
+    CameraTimeOverlay *time_overlay() const { return m_time_overlay; }
 
     void show_camera_view(bool active_monitor_only)
     {
@@ -312,10 +501,13 @@ public:
 
     void exit_camera_view()
     {
+        if (m_time_overlay) m_time_overlay->hide_now();
         if (m_native_fullscreen) ShowFullScreen(false);
 #ifdef __APPLE__
         if (m_close_button)
             detach_camera_fullscreen_overlay(this, m_close_button);
+        if (m_time_overlay)
+            detach_camera_fullscreen_overlay(this, m_time_overlay);
         restore_camera_fullscreen_presentation(m_presentation_state);
         m_presentation_state = nullptr;
 #endif
@@ -344,6 +536,7 @@ public:
         position_close_button();
         CallAfter([this] {
             show_close_button();
+            show_time_overlay();
             // Reclaim focus so ESC works immediately without clicking
             SetFocus();
         });
@@ -428,7 +621,18 @@ private:
     void on_mouse_motion(wxMouseEvent &event)
     {
         show_close_button();
+        show_time_overlay();
         event.Skip();
+    }
+
+    void show_time_overlay()
+    {
+        if (!m_time_overlay) return;
+        m_time_overlay->poke();
+#ifdef __APPLE__
+        if (m_time_overlay->IsShown())
+            attach_camera_fullscreen_overlay(this, m_time_overlay);
+#endif
     }
 
     void on_hide_timer(wxTimerEvent &)
@@ -474,6 +678,7 @@ private:
         m_hide_timer.Stop();
         m_fade_timer.Stop();
         if (m_close_button) m_close_button->Hide();
+        if (m_time_overlay) m_time_overlay->hide_now();
         if (m_owner) {
             m_owner->close_camera_fullscreen();
         } else {
@@ -557,6 +762,7 @@ private:
     }
 
     StatusBasePanel             *m_owner{nullptr};
+    CameraTimeOverlay           *m_time_overlay{nullptr};
     wxWeakRef<wxWindow>          m_top_level;
     wxPanel                     *m_video_host{nullptr};
     wxBoxSizer                  *m_video_sizer{nullptr};
@@ -2327,6 +2533,19 @@ bool StatusBasePanel::can_show_camera_fullscreen() const { return m_media_ctrl !
 
 bool StatusBasePanel::is_camera_fullscreen() const { return m_camera_fullscreen_frame != nullptr; }
 
+void StatusBasePanel::update_camera_time_overlay(int left_time_secs, bool is_printing_finished)
+{
+    const bool active = !is_printing_finished;
+    if (m_camera_time_overlay) m_camera_time_overlay->set_time(left_time_secs, active);
+    if (m_camera_fullscreen_frame) m_camera_fullscreen_frame->time_overlay()->set_time(left_time_secs, active);
+}
+
+void StatusBasePanel::clear_camera_time_overlay()
+{
+    if (m_camera_time_overlay) m_camera_time_overlay->set_time(0, false);
+    if (m_camera_fullscreen_frame) m_camera_fullscreen_frame->time_overlay()->set_time(0, false);
+}
+
 void StatusBasePanel::toggle_camera_fullscreen()
 {
     if (is_camera_fullscreen()) {
@@ -2341,6 +2560,10 @@ void StatusBasePanel::show_camera_fullscreen()
     if (!can_show_camera_fullscreen() || m_camera_fullscreen_frame || !m_camera_media_sizer) return;
 
     m_camera_fullscreen_frame = new CameraFullscreenFrame(this);
+    if (m_camera_time_overlay) {
+        m_camera_time_overlay->hide_now();
+        m_camera_fullscreen_frame->time_overlay()->copy_time_from(*m_camera_time_overlay);
+    }
 
     // Insert a black placeholder so the sizer does not collapse
     m_camera_placeholder = new wxPanel(this, wxID_ANY);
@@ -2550,6 +2773,18 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
     m_media_play_ctrl = new MediaPlayCtrl(this, m_media_ctrl, wxDefaultPosition, wxSize(-1, FromDIP(40)));
 
     Bind(EVT_MEDIA_FULLSCREEN, [this](wxCommandEvent &) { toggle_camera_fullscreen(); });
+
+    m_camera_time_overlay = new CameraTimeOverlay(this, [this]() -> wxRect {
+        // Only over the embedded video; the fullscreen window has its own overlay.
+        if (m_camera_fullscreen_frame || !m_media_ctrl || !m_media_ctrl->IsShownOnScreen()) return wxRect();
+        if (auto *tlw = dynamic_cast<wxTopLevelWindow *>(wxGetTopLevelParent(this)); tlw && (tlw->IsIconized() || !tlw->IsActive()))
+            return wxRect();
+        return m_media_ctrl->GetScreenRect();
+    });
+    m_media_ctrl->Bind(wxEVT_MOTION, [this](wxMouseEvent &e) {
+        if (m_camera_time_overlay && !m_camera_fullscreen_frame) m_camera_time_overlay->poke();
+        e.Skip();
+    });
 
     sizer->Add(m_media_ctrl, 1, wxEXPAND | wxALL, 0);
     sizer->Add(m_media_play_ctrl, 0, wxEXPAND | wxALL, 0);
@@ -5399,6 +5634,7 @@ void StatusPanel::update_subtask(MachineObject *obj)
             m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage().IsEmpty()? prepare_text : obj->get_curr_stage(), 0, obj);
             m_project_task_panel->update_progress_percent(NA_STR, wxEmptyString);
             m_project_task_panel->update_left_time(NA_STR);
+            clear_camera_time_overlay();
             m_project_task_panel->update_layers_num(obj->is_support_layer_num, wxString::Format(_L("Layer: %s"), NA_STR));
             update_basic_print_data(false);
         } else {
@@ -5411,6 +5647,7 @@ void StatusPanel::update_subtask(MachineObject *obj)
             m_project_task_panel->enable_partskip_button(obj, true);
             // update printing stage
             m_project_task_panel->update_left_time(obj->mc_left_time, obj->is_printing_finished());
+            update_camera_time_overlay(obj->mc_left_time, obj->is_printing_finished());
             if (obj->subtask_) {
                 m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage(), obj->subtask_->task_progress, obj);
                 m_project_task_panel->update_progress_percent(wxString::Format("%d", obj->subtask_->task_progress), "%");
@@ -5588,6 +5825,7 @@ void StatusPanel::reset_printing_values()
     m_project_task_panel->get_request_failed_panel()->Hide();
     update_basic_print_data(false);
     m_project_task_panel->update_left_time(NA_STR);
+    clear_camera_time_overlay();
     m_project_task_panel->update_layers_num(true, wxString::Format(_L("Layer: %s"), NA_STR));
     m_project_task_panel->updatePauseNum(false);
     m_project_task_panel->updatePauseMarkers(nullptr);
